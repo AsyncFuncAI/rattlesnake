@@ -1,0 +1,8 @@
+# Modeled on rattlesnake-deps/rattle/rattle/tests/outside/BUILD.bazel
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattlesnake_core",
+    deps = ["@rattle//library/std"],
+)

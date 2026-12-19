@@ -1,0 +1,9 @@
+# Modeled on rattlesnake-deps/rattle/rattle/tests/outside/MODULE.bazel
+# Once Rattle's Bazel toolchain is bootstrapped, run:
+#   bazel build //:rattlesnake_core
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattlesnake-deps/rattle/rattle",
+)

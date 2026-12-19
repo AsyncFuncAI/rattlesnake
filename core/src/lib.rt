@@ -1,0 +1,522 @@
+// Genuine Anthropic Rattle (.rt) port of the pure fixed-height virtual-list
+// row math from MyGo's `ui/virtual.go` (commit 803ebeeab94e8a0a4ded12d805ee9d74a377f69b).
+//
+// Uses Rattle's Rust dialect (`#![dialect(Rust)]`) plus genuine Rattle contracts
+// (`#[total]`, `ensures { ... }`) on pure integer clamping helpers.
+// Native build target (untested): `bazel build //:rattlesnake_core` once Rattle
+// is bootstrapped; an explicitly separated unverified Rust fallback bridge lives
+// in `../../fallback/bridge.rs`.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+/// `ui/virtual.go` — `const virtualOverscan = 2`
+pub const VIRTUAL_OVERSCAN: i64 = 2;
+
+/// `ui/virtual.go` — `const virtualMaxRows = 4096`
+pub const VIRTUAL_MAX_ROWS: i64 = 4096;
+
+/// `ui/virtual.go` as `usize`, for bounds-checked window clamping contracts.
+pub const VIRTUAL_MAX_ROWS_USIZE: usize = 4096;
+
+/// Alignment values matching `style/style.go:323-330` (`style.Alignment`).
+pub const ALIGN_AUTO: u8 = 0;
+pub const ALIGN_START: u8 = 1;
+pub const ALIGN_CENTER: u8 = 2;
+pub const ALIGN_END: u8 = 3;
+
+/// Return value of `fixed_bar` (`ui/virtual.go`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BarMetrics {
+    pub off: f64,
+    pub content: f64,
+    pub view: f64,
+}
+
+/// Return value of `fixed_move_to` (`ui/virtual.go`) and
+/// `fixed_scroll_to` (`ui/virtual.go`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AnchorPlace {
+    pub anchor: i64,
+    pub off: f64,
+}
+
+/// Return value of `fixed_scroll_by` (`ui/virtual.go`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrollResult {
+    pub anchor: i64,
+    pub off: f64,
+    pub moved: bool,
+    pub want_end: bool,
+}
+
+/// Return value of `fixed_window` (`ui/virtual.go`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WindowResult {
+    pub anchor: i64,
+    pub off: f64,
+    pub first: i64,
+    pub last: i64,
+    pub render_start: i64,
+    pub render_end: i64,
+    pub lead: f64,
+    pub at_end: bool,
+    /// Unconsumed upward travel. Subtract it from off on the next layout.
+    pub up_left: f64,
+}
+
+/// Clamps the top overscan start index `anchor - overscan` at 0.
+/// Corresponds to the downward loop bound in `(*virtual).layout`
+/// (`ui/virtual.go`: `for i := v.anchor - 1; i >= 0 && v.anchor-i <= v.overscan; i--`).
+#[total]
+pub fn clamp_overscan_start(anchor: usize, overscan: usize) -> usize
+    ensures { result ≤ anchor }
+{
+    if anchor > overscan {
+        anchor - overscan
+    } else {
+        0
+    }
+}
+
+/// Clamps the exclusive upper row index reachable from `anchor` within `n` rows
+/// under the `virtualMaxRows` cap (`ui/virtual.go`, `ui/virtual.go`:
+/// `for ; i < v.n && i-v.anchor < virtualMaxRows; i++`).
+#[total]
+pub fn clamp_window_end(anchor: usize, n: usize) -> usize
+    ensures { result ≤ n }
+    ensures { result - anchor ≤ types.VIRTUAL_MAX_ROWS_USIZE }
+{
+    if anchor >= n {
+        return n;
+    }
+    let rem = n - anchor;
+    if rem > VIRTUAL_MAX_ROWS_USIZE {
+        anchor + VIRTUAL_MAX_ROWS_USIZE
+    } else {
+        n
+    }
+}
+
+/// Port of `(*virtual).total()` for fixed-height rows (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// if v.n == 0 {
+///     return 0
+/// }
+/// if v.fixed > 0 {
+///     return float64(v.n)*float64(v.fixed+v.gap) - float64(v.gap)
+/// }
+/// ```
+pub fn fixed_total(n: i64, fixed: f32, gap: f32) -> f64 {
+    if n <= 0 {
+        return 0.0;
+    }
+    (n as f64) * ((fixed + gap) as f64) - (gap as f64)
+}
+
+/// Port of `(*virtual).top(i)` for fixed-height rows (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// if v.fixed > 0 {
+///     return float64(i) * float64(v.fixed+v.gap)
+/// }
+/// ```
+pub fn fixed_top(i: i64, fixed: f32, gap: f32) -> f64 {
+    (i as f64) * ((fixed + gap) as f64)
+}
+
+/// Port of `(*virtual).rowAt(y)` for fixed-height rows (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// if v.n == 0 {
+///     return 0
+/// }
+/// if v.fixed > 0 {
+///     return max(0, min(int(y/float64(v.fixed+v.gap)), v.n-1))
+/// }
+/// ```
+pub fn fixed_row_at(n: i64, fixed: f32, gap: f32, y: f64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let stride = (fixed + gap) as f64;
+    if stride <= 0.0 {
+        return 0;
+    }
+    let raw = (y / stride) as i64;
+    let capped = if raw < n - 1 { raw } else { n - 1 };
+    if capped > 0 { capped } else { 0 }
+}
+
+/// Port of `(*virtual).bar()` for fixed-height rows (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// return v.top(v.anchor) + v.off, v.total(), float64(v.h)
+/// ```
+pub fn fixed_bar(
+    n: i64,
+    fixed: f32,
+    gap: f32,
+    view_h: f32,
+    anchor: i64,
+    off: f64,
+) -> BarMetrics {
+    BarMetrics {
+        off: fixed_top(anchor, fixed, gap) + off,
+        content: fixed_total(n, fixed, gap),
+        view: view_h as f64,
+    }
+}
+
+/// Port of `(*virtual).moveTo(y)` for fixed-height rows (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// y = max(y, 0)
+/// v.anchor = v.rowAt(y)
+/// v.off = max(y-v.top(v.anchor), 0)
+/// ```
+pub fn fixed_move_to(n: i64, fixed: f32, gap: f32, y: f64) -> AnchorPlace {
+    let clamped_y = if y > 0.0 { y } else { 0.0 };
+    let anchor = fixed_row_at(n, fixed, gap, clamped_y);
+    let diff = clamped_y - fixed_top(anchor, fixed, gap);
+    let off = if diff > 0.0 { diff } else { 0.0 };
+    AnchorPlace { anchor, off }
+}
+
+/// Port of the delta calculation in `(*virtual).reveal(y, h)` (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// switch {
+/// case y < 0:
+///     v.scrollBy(float64(y))
+/// case y+h > v.h:
+///     v.scrollBy(float64(min(y+h-v.h, y)))
+/// }
+/// ```
+pub fn reveal_delta(y: f32, h: f32, view_h: f32) -> f64 {
+    if y < 0.0 {
+        y as f64
+    } else if y + h > view_h {
+        let bottom_push = y + h - view_h;
+        let d = if bottom_push < y { bottom_push } else { y };
+        d as f64
+    } else {
+        0.0
+    }
+}
+
+/// Port of `followPlace(justify, C, H)` (`ui/virtual.go`).
+///
+/// Go source:
+/// ```go
+/// switch {
+/// case C > H || justify == style.End:
+///     return H - C
+/// case justify == style.Center:
+///     return (H - C) / 2
+/// }
+/// return 0
+/// ```
+pub fn follow_place(justify: u8, content: f64, view: f64) -> f64 {
+    if content > view || justify == ALIGN_END {
+        view - content
+    } else if justify == ALIGN_CENTER {
+        (view - content) / 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Port of the pure scroll-step math in `(*virtual).scrollBy(dy)` for fixed-height
+/// rows (`ui/virtual.go`).
+///
+/// Returns the updated `(anchor, off)`, whether scrolling occurred (`moved`), and
+/// whether a far downward jump snapped to `want = n-1, wantAlign = End` (`want_end`).
+pub fn fixed_scroll_by(
+    n: i64,
+    fixed: f32,
+    gap: f32,
+    view_h: f32,
+    anchor: i64,
+    off: f64,
+    at_end: bool,
+    dy: f64,
+) -> ScrollResult {
+    if n <= 0 || dy == 0.0 || (dy < 0.0 && anchor == 0 && off <= 0.0) || (dy > 0.0 && at_end) {
+        return ScrollResult {
+            anchor,
+            off,
+            moved: false,
+            want_end: false,
+        };
+    }
+
+    let h64 = view_h as f64;
+    let far_thresh = h64 * 4.0;
+    if dy > far_thresh || -dy > far_thresh {
+        let to = fixed_top(anchor, fixed, gap) + off + dy;
+        if dy > 0.0 && to >= fixed_total(n, fixed, gap) - h64 - 0.5 {
+            ScrollResult {
+                anchor,
+                off,
+                moved: true,
+                want_end: true,
+            }
+        } else {
+            let place = fixed_move_to(n, fixed, gap, to);
+            ScrollResult {
+                anchor: place.anchor,
+                off: place.off,
+                moved: true,
+                want_end: false,
+            }
+        }
+    } else {
+        let step = (fixed as f64) + (gap as f64);
+        let mut next_anchor = anchor;
+        let mut next_off = off + dy;
+        if step > 0.0 {
+            while next_anchor < n - 1 && next_off >= step {
+                next_off -= step;
+                next_anchor += 1;
+            }
+        }
+        if next_anchor == 0 && next_off < 0.0 {
+            next_off = 0.0;
+        }
+        ScrollResult {
+            anchor: next_anchor,
+            off: next_off,
+            moved: true,
+            want_end: false,
+        }
+    }
+}
+
+/// Port of `(*virtual).scrollTo(i, align, l, t)` for fixed-height rows without
+/// sticky section headers (`ui/virtual.go`).
+pub fn fixed_scroll_to(
+    n: i64,
+    fixed: f32,
+    gap: f32,
+    view_h: f32,
+    anchor: i64,
+    off: f64,
+    target: i64,
+    align: u8,
+) -> AnchorPlace {
+    if target < 0 || target >= n {
+        return AnchorPlace { anchor, off };
+    }
+    let h64 = view_h as f64;
+    let gap64 = gap as f64;
+    let row_h = fixed as f64;
+    let mut eff_align = align;
+
+    if eff_align == ALIGN_AUTO {
+        let y = fixed_top(target, fixed, gap) - fixed_top(anchor, fixed, gap) - off;
+        if target < anchor || (target == anchor && off > 0.0) || y < 0.0 {
+            eff_align = ALIGN_START;
+        } else if y + row_h > h64 {
+            eff_align = ALIGN_END;
+        } else {
+            return AnchorPlace { anchor, off };
+        }
+    }
+
+    if eff_align == ALIGN_START {
+        AnchorPlace {
+            anchor: target,
+            off: 0.0,
+        }
+    } else if eff_align == ALIGN_END || eff_align == ALIGN_CENTER {
+        let room = if eff_align == ALIGN_CENTER {
+            (h64 + row_h) / 2.0
+        } else {
+            h64
+        };
+        let mut acc = row_h;
+        let mut j = target;
+        while acc < room && j > 0 {
+            j -= 1;
+            acc += row_h + gap64;
+        }
+        let next_off = if acc - room > 0.0 { acc - room } else { 0.0 };
+        AnchorPlace {
+            anchor: j,
+            off: next_off,
+        }
+    } else {
+        AnchorPlace { anchor, off }
+    }
+}
+
+/// Port of the pure fixed-height row windowing, upward-walk clamping, bottom
+/// clamping, `Justify` lead, overscan, `virtualMaxRows`, and `atEnd` calculation
+/// from `(*virtual).layout` (`ui/virtual.go`).
+pub fn fixed_window(
+    n: i64,
+    fixed: f32,
+    gap: f32,
+    view_h: f32,
+    anchor: i64,
+    off: f64,
+    overscan: i64,
+    justify: u8,
+) -> WindowResult {
+    let mut cur_anchor: i64;
+    let mut cur_off: f64;
+    if n <= 0 {
+        cur_anchor = 0;
+        cur_off = 0.0;
+    } else {
+        let clamped_hi = if anchor < n - 1 { anchor } else { n - 1 };
+        cur_anchor = if clamped_hi > 0 { clamped_hi } else { 0 };
+        cur_off = off;
+    }
+
+    // Upward walk past anchor (`ui/virtual.go`).
+    let mut mounts: i64 = 0;
+    let stride32_as_64 = (fixed + gap) as f64;
+    while cur_off < 0.0 && cur_anchor > 0 {
+        if mounts >= VIRTUAL_MAX_ROWS {
+            break;
+        }
+        cur_anchor -= 1;
+        mounts += 1;
+        cur_off += stride32_as_64;
+    }
+    let up_left = if cur_anchor > 0 && cur_off < 0.0 { -cur_off } else { 0.0 };
+    if cur_off < 0.0 {
+        cur_off = 0.0;
+    }
+
+    let gap64 = gap as f64;
+    let h64 = view_h as f64;
+    let rh = fixed as f64;
+    let eff_overscan = if overscan > 0 { overscan } else { 0 };
+
+    let mut lead: f64 = 0.0;
+    let mut last: i64 = cur_anchor;
+    let mut end: i64 = cur_anchor;
+    let mut at_end = false;
+
+    // Up to 4 layout passes for bottom-clamping and Justify lead (`ui/virtual.go`).
+    let mut pass: i64 = 0;
+    while pass < 4 {
+        pass += 1;
+        let mut y = lead - cur_off;
+        let mut i = cur_anchor;
+        let mut below: i64 = 0;
+        last = cur_anchor;
+
+        while i < n && i - cur_anchor < VIRTUAL_MAX_ROWS {
+            if y >= h64 {
+                if below >= eff_overscan {
+                    break;
+                }
+                below += 1;
+            } else {
+                last = i + 1;
+            }
+            y += rh + gap64;
+            i += 1;
+        }
+
+        end = i;
+        let bottom = y - gap64;
+
+        if end == n
+            && below == 0
+            && bottom < h64 - 0.01
+            && (cur_anchor > 0 || cur_off > 0.0)
+        {
+            cur_off -= h64 - bottom;
+            while cur_off < 0.0 && cur_anchor > 0 {
+                cur_anchor -= 1;
+                cur_off += rh + gap64;
+            }
+            if cur_off < 0.0 {
+                cur_off = 0.0;
+            }
+            continue;
+        }
+
+        if lead == 0.0
+            && end == n
+            && below == 0
+            && cur_anchor == 0
+            && cur_off <= 0.0
+            && bottom < h64 - 0.01
+        {
+            if justify == ALIGN_END {
+                lead = h64 - bottom;
+            } else if justify == ALIGN_CENTER {
+                lead = (h64 - bottom) / 2.0;
+            }
+            if lead > 0.0 {
+                continue;
+            }
+        }
+
+        at_end = end == n && bottom <= h64 + 0.01;
+        break;
+    }
+
+    let first = cur_anchor;
+    let raw_start = cur_anchor - eff_overscan;
+    let render_start = if raw_start > 0 { raw_start } else { 0 };
+    let render_end = end;
+
+    WindowResult {
+        anchor: cur_anchor,
+        off: cur_off,
+        first,
+        last,
+        render_start,
+        render_end,
+        lead,
+        at_end,
+        up_left,
+    }
+}
+
+/// Port of `(*virtual).page(i, d)` for fixed-height rows without a pinned header
+/// (`ui/virtual.go`).
+pub fn fixed_page(
+    n: i64,
+    fixed: f32,
+    gap: f32,
+    view_h: f32,
+    first: i64,
+    last: i64,
+    i: i64,
+    dir: i64,
+) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let h64 = view_h as f64;
+    if dir > 0 && i >= first && i < last - 1 {
+        return last - 1;
+    }
+    if dir < 0 && i > first && i < last {
+        return first;
+    }
+    if dir > 0 {
+        let jumped = fixed_row_at(n, fixed, gap, fixed_top(i, fixed, gap) + h64);
+        let step_one = if i + 1 < n - 1 { i + 1 } else { n - 1 };
+        if jumped > step_one { jumped } else { step_one }
+    } else {
+        let target_y = fixed_top(i, fixed, gap) - h64;
+        let clamped_y = if target_y > 0.0 { target_y } else { 0.0 };
+        fixed_row_at(n, fixed, gap, clamped_y)
+    }
+}

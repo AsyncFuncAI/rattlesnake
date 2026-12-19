@@ -1,0 +1,2 @@
+# Modeled on rattlesnake-deps/rattle/rattle/tests/outside/.bazelrc
+try-import %workspace%/../../rattlesnake-deps/rattle/rattle/user.bazelrc

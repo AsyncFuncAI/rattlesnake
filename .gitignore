@@ -1,0 +1,3 @@
+/build/
+/core/bazel-*
+/core/MODULE.bazel.lock

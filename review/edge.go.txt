@@ -1,0 +1,19 @@
+package ui
+
+import (
+	"math"
+	"testing"
+)
+
+func TestRattlesnakeEdge(t *testing.T) {
+	for _, pair := range [][2]float32{{24, 2}, {16.1, 0.2}, {32, 0}, {1, 0}} {
+		v := virtual[int, int]{n: 1000000, fixed: pair[0], gap: pair[1]}
+		for _, i := range []int{1, 2, 999999} {
+			edge := v.top(i)
+			t.Log(pair, i, edge, v.rowAt(math.Nextafter(edge, 0)), v.rowAt(edge), v.rowAt(edge-0.01))
+			if v.rowAt(edge) != i || v.rowAt(math.Nextafter(edge, 0)) != i-1 || v.rowAt(edge-0.01) != i-1 {
+				t.Fail()
+			}
+		}
+	}
+}
