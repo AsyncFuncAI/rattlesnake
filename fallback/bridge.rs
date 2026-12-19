@@ -36,7 +36,7 @@ pub struct ScrollOut {
     pub _pad: [u8; 6],
 }
 
-/// C-ABI mirror of `core_math::WindowResult` (64 bytes, 8-byte aligned).
+/// C-ABI mirror of `core_math::WindowResult` (72 bytes, 8-byte aligned).
 #[repr(C)]
 pub struct WindowOut {
     pub anchor: i64,
@@ -48,6 +48,7 @@ pub struct WindowOut {
     pub lead: f64,
     pub at_end: u8,
     pub _pad: [u8; 7],
+    pub up_left: f64,
 }
 
 #[no_mangle]
@@ -216,6 +217,7 @@ pub extern "C" fn rs_fixed_window(
             lead: res.lead,
             at_end: if res.at_end { 1 } else { 0 },
             _pad: [0; 7],
+            up_left: res.up_left,
         };
     }
 }

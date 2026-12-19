@@ -34,3 +34,10 @@ clean:
 review: $(STRIPPED_CORE)
 	$(RUSTC) --edition 2021 --test review/check.rs -o build/review
 	./build/review
+
+.PHONY: test demo
+test: fallback review
+	go -C tests test -count=1 ./...
+
+demo: fallback
+	go -C tests run ./demo
